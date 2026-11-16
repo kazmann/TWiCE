@@ -4605,24 +4605,37 @@ void generate_isopach_analysis(DEP *l){
 	* - This dataset is used to construct Walker-style plots
 	*   relating isopach area and mass loading.
 	*/
-  outfile = fopen("DF.txt", "w");
+outfile = fopen("DF.txt", "w");
 
-  fprintf(outfile, "MaxS(kg/m2)\t0.1MaxS\t0.01MaxS\tD\tF\n");
-  fprintf(outfile, "%1.4f\t%1.4f\t%1.4f\t", maxS, 0.1*maxS, 0.01*maxS);
-  	for(j=0; j<jmax; j++){
-  		if(l2[j].ttlmassloading >= 0.1*maxS && l2[j+1].ttlmassloading < 0.1*maxS){
-  		ratio = (0.1*maxS - l2[j+1].ttlmassloading) / (l2[j].ttlmassloading - l2[j+1].ttlmassloading);
-  		intF =  (l2[j].smallerthan1mm / l2[j].ttlmassloading - l2[j+1].smallerthan1mm / l2[j+1].ttlmassloading) * ratio + l2[j+1].smallerthan1mm / l2[j+1].ttlmassloading;
-  		}
-  		
-  		if(l2[j].ttlmassloading >= 0.01*maxS && l2[j+1].ttlmassloading < 0.01*maxS){
-  		ratio = (0.01*maxS - l2[j+1].ttlmassloading) / (l2[j].ttlmassloading - l2[j+1].ttlmassloading);
-  		intA = (l2[j].dep[0] - l2[j + 1].dep[0]) * ratio + l2[j + 1].dep[0];
-  		break;
-  		}
-  	}
-  fprintf(outfile, "%1.4f\t%1.4f\n", intA, intF);
-  fclose(outfile);
+fprintf(outfile, "MaxS(kg/m2)\t0.1MaxS\t0.01MaxS\tD\tF\n");
+fprintf(outfile, "%1.4f\t%1.4f\t%1.4f\t", maxS, 0.1*maxS, 0.01*maxS);
+
+intA = -9999.0;
+intF = -9999.0;
+
+for(j=0; j<j2-1; j++){
+    if(l2[j].ttlmassloading >= 0.1*maxS &&
+       l2[j+1].ttlmassloading < 0.1*maxS){
+        ratio = (0.1*maxS - l2[j+1].ttlmassloading)
+              / (l2[j].ttlmassloading - l2[j+1].ttlmassloading);
+        intF = (l2[j].smallerthan1mm / l2[j].ttlmassloading
+              - l2[j+1].smallerthan1mm / l2[j+1].ttlmassloading)
+              * ratio
+              + l2[j+1].smallerthan1mm / l2[j+1].ttlmassloading;
+    }
+
+    if(l2[j].ttlmassloading >= 0.01*maxS &&
+       l2[j+1].ttlmassloading < 0.01*maxS){
+        ratio = (0.01*maxS - l2[j+1].ttlmassloading)
+              / (l2[j].ttlmassloading - l2[j+1].ttlmassloading);
+        intA = (l2[j].dep[0] - l2[j+1].dep[0])
+             * ratio + l2[j+1].dep[0];
+        break;
+    }
+}
+
+fprintf(outfile, "%1.4f\t%1.2f\n", intA, intF*100);
+fclose(outfile);
   
   
   // 20250129

@@ -17,7 +17,7 @@
 // cc main.c -o twicec -lm
 //
 // GPU
-// nvcc -x cu -DCUDA main.c -o twiceg
+// nvcc -ccbin g++-12 -x cu -DCUDA -Xcompiler=-fopenmp main.c -o twiceg
 //
 #include <stdio.h>
 #include <math.h>
@@ -34,6 +34,7 @@
 #ifdef CUDA
 
 #include <cuda_runtime.h>
+#include <limits.h>
 
 #define CUDA_CHECK(call) do {                                      \
     cudaError_t err = (call);                                      \
@@ -2676,7 +2677,11 @@ void calculate_massloading(
 		// 6. Compute mass loading at ground locations
 		if(SDIMCUTOFF > 0){
 			double *massloading_loc_source_phi; // =  massloading data for each combination of location, s (position in plume) and phi (grain size, decimal phi)
-			massloading_loc_source_phi = (double*)calloc(PHIDECDIM * SDIMCUTOFF * LOCDIM, sizeof(double));
+			massloading_loc_source_phi = NULL;
+#if defined(CUDA) && !defined(TEST)
+            if(WRITE_DECIMAL_MASSLOADING)
+#endif
+            massloading_loc_source_phi = (double*)calloc((size_t)PHIDECDIM * SDIMCUTOFF * LOCDIM, sizeof(double));
 		
 #ifdef CUDA
 			calc_mass_loading(sourceZ, cloud_center_x, cloud_center_y, cloud_sigma2, locX, locY, locZ, massloading_loc_source_phi, tmpmassloading, massreleased_per_ds_and_phidec);
@@ -3280,7 +3285,12 @@ void calc_mass_loading(double *sourceZ, double *cloud_center_x, double *cloud_ce
 	* F in the name of parameter (e.g. ttlmlF) means such parameters are temporaly ones in CPU
 	*/
 
-	int chunk_locdim = 16384;  // Empirically tuned on NVIDIA GeForce RTX 3060; output verified by diff
+	// Bound temporary storage and retain 32-bit launch indexing.
+    size_t terms = (size_t)SDIMCUTOFF * PHIDECDIM;
+    int chunk_locdim = WRITE_DECIMAL_MASSLOADING ? 16384 : 262144;
+    if (terms == 0 || terms > INT_MAX) { fprintf(stderr,"Invalid source dimensions\n"); exit(EXIT_FAILURE); }
+    if ((size_t)chunk_locdim > INT_MAX / terms) chunk_locdim = (int)(INT_MAX / terms);
+    if (LOCDIM > 0 && chunk_locdim > LOCDIM) chunk_locdim = LOCDIM;
 
 	/* 1. Define size of arrays used in GPU */
 	/*
@@ -3323,7 +3333,7 @@ void calc_mass_loading(double *sourceZ, double *cloud_center_x, double *cloud_ce
 
 	// Allocate host buffers used for double-to-float conversion
 	float *sourceZF, *centXF, *centYF, *sigsqF, *locXF, *locYF, *locZF, *massreleasedF;
-	sourceZF = (float *)malloc(SDIMCUTOFF * sizeof(float));
+	sourceZF = (float *)malloc((size_t)PHIDECDIM * SDIMCUTOFF * sizeof(float));
 	centXF = (float *)malloc(PSZ * sizeof(float));
 	centYF = (float *)malloc(PSZ * sizeof(float));
 	sigsqF = (float *)malloc(PSZ * sizeof(float));
@@ -3460,70 +3470,55 @@ __global__ void funcD01_direct(
     float *locZ,
     float *massreleased
 ){
-    int j = blockIdx.x;      // 1 block = 1 location
-    int t = threadIdx.x;
-
+    
+    constexpr int P=4;
+    const int first=blockIdx.x*P, t=threadIdx.x, n=sdim*phidecdim;
     extern __shared__ float shsum[];
-
-    float local_sum = 0.0f;
-    int n = sdim * phidecdim;
-
-    for (int m = t; m < n; m += blockDim.x) {
-        int i = m / phidecdim;
-        int phidec = m % phidecdim;
-
-        if (locZ[j] >= sourceZD[i]) continue;
-
-        int k = (int)(locZ[j] / zdelta);
-
-        int idx_pik = flatten_pik(phidec, i, k, sdim, zdim);	// idx (phidec, s, z)
-        int idx_pi  = flatten_pi(phidec, i, sdim);				// idx (phidec, s)
-
-        float depcentX =
-            centX[idx_pik + 1]
-            + (centX[idx_pik] - centX[idx_pik + 1])
-            * (zdelta * (k + 1) - locZ[j]) / zdelta;
-
-        float depcentY =
-            centY[idx_pik + 1]
-            + (centY[idx_pik] - centY[idx_pik + 1])
-            * (zdelta * (k + 1) - locZ[j]) / zdelta;
-
-        float sigma2 =
-            cloud_sigma2[idx_pik + 1]
-            + (cloud_sigma2[idx_pik] - cloud_sigma2[idx_pik + 1])
-            * (zdelta * (k + 1) - locZ[j]) / zdelta;
-
-        float square_distance =
-            (depcentX - locX[j]) * (depcentX - locX[j])
-            + (depcentY - locY[j]) * (depcentY - locY[j]);
-
-#ifndef TEPHRA2
-        local_sum +=
-            1.0f / ((float)(M_2PI) * sigma2)
-            * exp(-square_distance / (2.0f * sigma2))
-            * massreleased[idx_pi];
-#else
-        local_sum +=
-            1.0f / (M_PI * sigma2)
-            * exp(-square_distance / sigma2)
-            * massreleased[idx_pi];
-#endif
+    float acc[P]={},x[P],y[P],z[P],offset[P];
+    int layer[P];
+    #pragma unroll
+    for(int q=0;q<P;q++){
+        int j=first+q<locdim?first+q:first;
+        x[q]=locX[j]; y[q]=locY[j]; z[q]=locZ[j];
+        int k=(int)(z[q]/zdelta);
+        layer[q]=k*n;
+        offset[q]=zdelta*(k+1)-z[q];
     }
-
-    shsum[t] = local_sum;
+    for(int m=t;m<n;m+=blockDim.x){
+        // Fetch the first active level once, sharing its two endpoints.
+        int ref=-1;
+        float ax=0,bx=0,ay=0,by=0,asq=0,bsq=0;
+        #pragma unroll
+        for(int q=0;q<P;q++){
+            if(first+q>=locdim || z[q]>=sourceZD[m])continue;
+            const int at=layer[q]+m;
+            if(ref<0){
+                ref=at;
+                ax=centX[at]; bx=centX[at+n];
+                ay=centY[at]; by=centY[at+n];
+                asq=cloud_sigma2[at]; bsq=cloud_sigma2[at+n];
+            }
+            float u=at==ref?ax:centX[at], v=at==ref?bx:centX[at+n];
+            float dx=v+(u-v)*offset[q]/zdelta-x[q];
+            u=at==ref?ay:centY[at]; v=at==ref?by:centY[at+n];
+            float dy=v+(u-v)*offset[q]/zdelta-y[q];
+            u=at==ref?asq:cloud_sigma2[at]; v=at==ref?bsq:cloud_sigma2[at+n];
+            float sigma2=v+(u-v)*offset[q]/zdelta;
+            float square_distance=dx*dx+dy*dy;
+            acc[q]+=1.0f/((float)(M_2PI)*sigma2)*exp(-square_distance/(2.0f*sigma2))*massreleased[m];
+        }
+    }
+    for(int q=0;q<P;q++)shsum[q*blockDim.x+t]=acc[q];
     __syncthreads();
-
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (t < stride) {
-            shsum[t] += shsum[t + stride];
+    for(int stride=blockDim.x/2;stride;stride>>=1){
+        if(t<stride)for(int q=0;q<P;q++){
+            int pos=q*blockDim.x+t;
+            shsum[pos]+=shsum[pos+stride];
         }
         __syncthreads();
     }
+    if(t==0)for(int q=0;q<P;q++)if(first+q<locdim)ttlmlD[first+q]=shsum[q*blockDim.x];
 
-    if (t == 0) {
-        ttlmlD[j] = shsum[0];
-    }
 }
 
 /**
@@ -3606,28 +3601,28 @@ __global__ void funcD01a(
 
         /*
          * idx_pik indexes arrays flattened from:
-         *   [phidec][source][z]
+         *   [z][source][phidec]
          *
          * idx_pi indexes arrays flattened from:
-         *   [phidec][source]
+         *   [source][phidec]
          */
 		 
-		idx_pik = flatten_pik(phidec, i, k, sdim, zdim);
-		idx_pi = flatten_pi(phidec, i, sdim);
+		idx_pik = (k * sdim + i) * phidecdim + phidec;
+		idx_pi = i * phidecdim + phidec;
 
         depcentX =
-            centX[idx_pik + 1]
-            + (centX[idx_pik] - centX[idx_pik + 1])
+            centX[idx_pik + sdim * phidecdim]
+            + (centX[idx_pik] - centX[idx_pik + sdim * phidecdim])
             * (zdelta * (k + 1) - locZ[j]) / zdelta;
 
         depcentY =
-            centY[idx_pik + 1]
-            + (centY[idx_pik] - centY[idx_pik + 1])
+            centY[idx_pik + sdim * phidecdim]
+            + (centY[idx_pik] - centY[idx_pik + sdim * phidecdim])
             * (zdelta * (k + 1) - locZ[j]) / zdelta;
 
         sigma2 =
-            cloud_sigma2[idx_pik + 1]
-            + (cloud_sigma2[idx_pik] - cloud_sigma2[idx_pik + 1])
+            cloud_sigma2[idx_pik + sdim * phidecdim]
+            + (cloud_sigma2[idx_pik] - cloud_sigma2[idx_pik + sdim * phidecdim])
             * (zdelta * (k + 1) - locZ[j]) / zdelta;
 
         square_distance =
@@ -3641,7 +3636,7 @@ __global__ void funcD01a(
          * Only sources above the current location (locZ[j]) contribute
          * to mass loading at that location.
          */
-        if(locZ[j] < sourceZD[i]){
+        if(locZ[j] < sourceZD[i*phidecdim]){
             /* Original formulation: Bonadonna et al. (2005) */
             massloading_loc_source_phiD[tid] =
                 1 / (M_2PI * sigma2)
@@ -3780,14 +3775,15 @@ static void prepare_mass_loading(
  */
 static void allocate_device_buffers_struct(Buffers *b, int chunk_locdim)
 {
-    CUDA_CHECK(cudaMalloc((void**)&b->device.massloading_loc_source_phiD,
+    b->device.massloading_loc_source_phiD = NULL;
+    if (WRITE_DECIMAL_MASSLOADING) CUDA_CHECK(cudaMalloc((void**)&b->device.massloading_loc_source_phiD,
         b->LSP * sizeof(float)));
 
     CUDA_CHECK(cudaMalloc((void**)&b->device.ttlmlD,
         chunk_locdim * sizeof(float)));
 
     CUDA_CHECK(cudaMalloc((void**)&b->device.sourceZD,
-        SDIMCUTOFF * sizeof(float)));
+        (size_t)PHIDECDIM * SDIMCUTOFF * sizeof(float)));
 
     CUDA_CHECK(cudaMalloc((void**)&b->device.centXD,
         b->PSZ * sizeof(float)));
@@ -3829,12 +3825,12 @@ static void allocate_device_buffers_struct(Buffers *b, int chunk_locdim)
  *
  *   centXF, centYF, sigsqF :
  *     cloud properties indexed by (phidec, s, z)
- *       layout = [phidec][s][z] → flattened to 1D
+ *       layout = [z][s][phidec] → flattened to 1D
  *       size = PSZ = PHIDECDIM * SDIM * ZDIM
  *
  *   massreleasedF :
  *     released mass per (phidec, s)
- *       layout = [phidec][s]
+ *       layout = [s][phidec]
  *       size = PHIDECDIM * SDIMCUTOFF
  *
  * Notes:
@@ -3851,7 +3847,7 @@ static void pack_fixed_data_buffers(
     double *massreleased
 ){
     for (int s = 0; s < SDIMCUTOFF; s++) {
-        b->host.sourceZF[s] = (float)sourceZ[s];
+        for(int h=0;h<PHIDECDIM;h++) b->host.sourceZF[s*PHIDECDIM+h] = (float)sourceZ[s];
     }
 
     for (int phidec = 0; phidec < PHIDECDIM; phidec++) {
@@ -3864,9 +3860,7 @@ static void pack_fixed_data_buffers(
 					+ z;
 
 				size_t dst =
-					(size_t)phidec * SDIMCUTOFF * ZDIM_GPU
-					+ (size_t)s * ZDIM_GPU
-					+ z;
+					((size_t)z * SDIMCUTOFF + s) * PHIDECDIM + phidec;
 
                 b->host.centXF[dst] = (float)cloud_center_x[src];
                 b->host.centYF[dst] = (float)cloud_center_y[src];
@@ -3882,7 +3876,7 @@ static void pack_fixed_data_buffers(
                 (size_t)phidec * SDIM_FOR_FALL_CALC + s;
 
             size_t dst =
-                (size_t)phidec * SDIMCUTOFF + s;
+                (size_t)s * PHIDECDIM + phidec;
 
             b->host.massreleasedF[dst] =
                 (float)massreleased[src];
@@ -3911,7 +3905,7 @@ static void copy_fixed_data_to_device_buffers(Buffers *b)
 	CUDA_CHECK(cudaMemcpy(
 		b->device.sourceZD,
 		b->host.sourceZF,
-		SDIMCUTOFF * sizeof(float),
+		(size_t)PHIDECDIM * SDIMCUTOFF * sizeof(float),
 		cudaMemcpyHostToDevice
 	));
 
@@ -4128,8 +4122,8 @@ static void launch_mass_loading_kernels_buffers(
 	if (!(WRITE_DECIMAL_MASSLOADING)) {
 		int blocksize = 64;
 		dim3 block(blocksize);
-		dim3 grid_reduce(locN);
-		size_t shmem = blocksize * sizeof(float);
+		dim3 grid_reduce((locN+3)/4);
+		size_t shmem = 4 * blocksize * sizeof(float);
 
 		funcD01_direct<<<grid_reduce, block, shmem>>>(
 			locN, ZDIM_GPU, SDIMCUTOFF, PHIDECDIM, (float)Z_DELTA,
@@ -4243,7 +4237,7 @@ static void cleanup_buffers(Buffers *b)
 	CUDA_CHECK(cudaFree(b->device.sigsqD));
 	CUDA_CHECK(cudaFree(b->device.massreleasedD));
 
-	CUDA_CHECK(cudaFree(b->device.massloading_loc_source_phiD));
+	if(b->device.massloading_loc_source_phiD) CUDA_CHECK(cudaFree(b->device.massloading_loc_source_phiD));
 	CUDA_CHECK(cudaFree(b->device.ttlmlD));
 }
 /* end of Step 7 */
@@ -4733,7 +4727,39 @@ void write_deposit_summary(DEP *location_properties){
 	}
 	fprintf(outfile, "\n");
 
-	/*write data*/
+	
+#ifdef CUDA
+    // Parallel formatting in bounded batches. Only the caller writes the file.
+    const int batch=8192, rowbytes=512;
+    if(MIN_GRAINSIZE-MAX_GRAINSIZE==10){
+        char *buf=(char*)malloc((size_t)batch*rowbytes);
+        if(buf){
+            int lengths[batch];
+            for(int first=0;first<LOCDIM;first+=batch){
+                int count=LOCDIM-first<batch?LOCDIM-first:batch;
+                #pragma omp parallel for schedule(static)
+                for(int r=0;r<count;++r){
+                    const DEP *p=&location_properties[first+r];
+                    double f=p->ttlmassloading>0?p->smallerthan1mm/p->ttlmassloading*100.0:0.0;
+                    lengths[r]=snprintf(buf+(size_t)r*rowbytes,rowbytes,
+                      "%1.0f\t%1.0f\t%1.0f\t%1.1f\t%1.4e\t%1.4f\t%1.4f"
+                      "\t%1.4e\t%1.4e\t%1.4e\t%1.4e\t%1.4e\t%1.4e\t%1.4e\t%1.4e\t%1.4e\t%1.4e\n",
+                      p->x+VENT_EASTING,p->y+VENT_NORTHING,p->z,p->dist,p->ttlmassloading,f,p->meandiameter,
+                      p->dep[9],p->dep[8],p->dep[7],p->dep[6],p->dep[5],p->dep[4],p->dep[3],p->dep[2],p->dep[1],p->dep[0]);
+                }
+                for(int r=0;r<count;++r){
+                    int len=lengths[r];
+                    if(len<0||len>=rowbytes||fwrite(buf+(size_t)r*rowbytes,1,len,outfile)!=(size_t)len)abort();
+                }
+            }
+            free(buf);
+            if(fclose(outfile))abort();
+            return;
+        }
+    }
+
+#endif
+/*write data*/
 	for(int j = 0; j < LOCDIM; j++){
 		fprintf(outfile, "%1.0f\t%1.0f\t%1.0f\t%1.1f", location_properties[j].x + VENT_EASTING, location_properties[j].y + VENT_NORTHING, location_properties[j].z, location_properties[j].dist);
 		double fraction = 0.0;

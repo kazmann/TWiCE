@@ -3500,7 +3500,7 @@ __global__ void funcD01_direct(
 
 #ifndef TEPHRA2
         local_sum +=
-            1.0f / (M_2PI * sigma2)
+            1.0f / ((float)(M_2PI) * sigma2)
             * exp(-square_distance / (2.0f * sigma2))
             * massreleased[idx_pi];
 #else
@@ -4634,7 +4634,7 @@ for(j=0; j<j2-1; j++){
     }
 }
 
-fprintf(outfile, "%1.4f\t%1.2f\n", intA, intF*100);
+fprintf(outfile, "%1.4f\t%1.2f\n", intA, intF == -9999.0 ? -9999.0 : intF*100);
 fclose(outfile);
   
   

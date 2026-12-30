@@ -82,6 +82,7 @@ int WRITE_COLUMN_FILES = 0;
 int WRITE_CONF = 0;
 int PRINT_PROGRESS = 0;
 int WRITE_MASSLOADING = 1;
+int WRITE_BINARY = 0;
 int WRITE_DECIMAL_MASSLOADING = 0;
 int WRITE_DECIMAL_FALL_TRAJ = 0;
 
@@ -578,6 +579,44 @@ void free_all(double *wind_alt, double *wind_v, double *wind_dir,
 // input → setup → compute → output → cleanup
 // =========================
 
+/* result.bin: N mass loadings (kg/m^2), then N means (phi).
+ * Native float32, input order, no header. Write before isopach sorting. */
+static void write_binary_result(const DEP *locations) {
+    const char *path = "result.bin";
+    float buffer[4096];
+    if (sizeof(float) != 4) {
+        fprintf(stderr, "WRITE_BINARY requires 32-bit floats\n");
+        exit(EXIT_FAILURE);
+    }
+    FILE *out = fopen(path, "wb");
+    if (!out) {
+        perror(path);
+        exit(EXIT_FAILURE);
+    }
+    for (int field = 0; field < 2; ++field) {
+        for (int first = 0; first < LOCDIM; ) {
+            int count = LOCDIM - first;
+            if (count > 4096) count = 4096;
+            for (int i = 0; i < count; ++i) {
+                const DEP *p = &locations[first + i];
+                buffer[i] = (float)(field ? p->meandiameter : p->ttlmassloading);
+            }
+            if (fwrite(buffer, sizeof(float), count, out) != (size_t)count) {
+                perror(path);
+                fclose(out);
+                remove(path);
+                exit(EXIT_FAILURE);
+            }
+            first += count;
+        }
+    }
+    if (fclose(out) != 0) {
+        perror(path);
+        remove(path);
+        exit(EXIT_FAILURE);
+    }
+}
+
 int main(int argc, char *argv[]) {
 	/* 1. INPUT */
 
@@ -590,7 +629,7 @@ int main(int argc, char *argv[]) {
 	}
 
 	/* 1.1. read config file */
-	init_globals(argv[1]);		// to set WRITE_CONF which shows parameter in conf before run
+	if (init_globals(argv[1]) != 0) return EXIT_FAILURE;		// to set WRITE_CONF which shows parameter in conf before run
 
 	/* 1.1.1. set calculate grain size range*/
 	PHIDECDIM = (int)round(1.0 / INTERVAL_DECIMAL_PHI);
@@ -792,6 +831,7 @@ int main(int argc, char *argv[]) {
 
 	/* 7.1. massloading and isopach */
 	store_total_massloading_and_mean_phi(location_properties, ttlmassloading, cummassphi);	//calculate mean diameter for each location
+	if (WRITE_BINARY) write_binary_result(location_properties);
 	if(WRITE_MASSLOADING){write_deposit_summary(location_properties);		//massloading.txt
 	createisopachdata(location_properties);}						//S_vs_Area.txt
 
@@ -1257,6 +1297,16 @@ int init_globals(char *config_file) {
       token = strtok_r(NULL, space, ptr1);
       WRITE_MASSLOADING = strtod(token, NULL);
       if(WRITE_CONF) fprintf(stderr, "WRITE_MASSLOADING = %d\n", WRITE_MASSLOADING);
+    }
+    else if (!strncmp(token, "WRITE_BINARY", strlen("WRITE_BINARY"))) {
+      token = strtok_r(NULL, space, ptr1);
+      if (!token || (*token != '0' && *token != '1') || (token[1] && token[1] != '\r')) {
+        fprintf(stderr, "WRITE_BINARY requires 0 or 1\n");
+        fclose(in_config);
+        return 1;
+      }
+      WRITE_BINARY = *token - '0';
+      if(WRITE_CONF) fprintf(stderr, "WRITE_BINARY = %d\n", WRITE_BINARY);
     }
     else if (!strncmp(token, "PRINT_PROGRESS", strlen("PRINT_PROGRESS"))) {
       token = strtok_r(NULL, space, ptr1);

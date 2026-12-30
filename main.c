@@ -1,24 +1,87 @@
-// TWiCE; Tephra simulation in Windy conditions with CUDA Execution
-// Developed by K. Mannen in 2022
-// Modified in 20230714 TO ASSIGN kw and ks from configfile
-// Modified on 20230909 TO CALCULATE PLUME TRAJECTORY USING INDEPENDENT ds
-// Modified on 20240728 OUTPUT FALL DATA FOR EACH 0.1 PHI INTERVAL; CORRECTION OF CALCULATION; PARAMETER NAME CHANGE, INTERVAL_PHI -> INTERVAL_DECIMAL_PHI;
-// 						Output decimal_falldriftX_#.txt, decimal_falldriftY_#.txt, decimal_falltime_#.txt
-// 						Output time after vent in plume.txt file
-//						U = V after reaching Hb
-// Modified on 20240729 OUTPUT particle_segregation_##.txt, which depict amount of segregation from each position along plume axis s and phidec sizeclass
-// 20241119 Typo correction 255 -> 225 in L1518
-// 20260426 Starting Add Comments
-// 20260720 unified funcD01 / CPU-GPU compatible code / Speed up.
+/*
+ * TWiCE
+ * Tephra simulation in Windy conditions with CUDA Execution
+ *
+ * Developed by Kazutaka Mannen in 2022.
+ *
+ * Description:
+ *   TWiCE is a numerical model for simulating tephra transport
+ *   and deposition under windy conditions.
+ *   It supports both CPU-based computation and GPU acceleration
+ *   using NVIDIA CUDA.
+ *
+ * Repository:
+ *   https://github.com/kazmann/TWiCE
+ *
+ * An Apple Metal implementation is also available at:
+ *   https://github.com/kazmann/TWiCE_METAL
+ *
+ * Development history:
+ *
+ *   2022
+ *     Initial development of TWiCE.
+ *
+ *   2023-07-14
+ *     Enabled configuration of entrainment coefficients
+ *     kw and ks through the configuration file.
+ *
+ *   2023-09-09
+ *     Introduced independent integration steps for plume
+ *     trajectory and particle dispersal calculations.
+ *
+ *   2024-07-28
+ *     Added particle fall data output at 0.1 phi intervals.
+ *     Corrected numerical calculations.
+ *     Renamed INTERVAL_PHI to INTERVAL_DECIMAL_PHI.
+ *     Added elapsed time since release from the vent to plume.txt.
+ *     Set U = V after reaching Hb.
+ *
+ *   2024-07-29
+ *     Added particle_segregation_##.txt to record particle
+ *     segregation along the plume axis for each grain-size class.
+ *
+ *   2024-11-19
+ *     Corrected a typographical error (255 to 225).
+ *
+ *   2026-04-26
+ *     Began documenting the source code.
+ *
+ *   2026-07-20
+ *     Unified funcD01 and improved CPU/GPU compatibility
+ *     and computational performance.
+ *
+ *   2026-12-26
+ *     Substantially improved CUDA performance through:
+ *       - Elimination of unintended double-precision arithmetic
+ *         in the Gaussian deposition kernel.
+ *       - Reorganization of GPU memory layout:
+ *           [phidec][s][z] -> [z][s][phidec]
+ *           [phidec][s]    -> [s][phidec]
+ *       - Simultaneous processing of multiple locations.
+ *       - Parallel formatting of output data using OpenMP.
+ *
+ *     Benchmark results on an NVIDIA GeForce RTX 3060:
+ *       Number of computational locations: 175,851
+ *       Previous version:  3.311 seconds
+ *       Optimized version: 0.939 seconds
+ *       Speedup: 3.53x (71.65% reduction in execution time)
+ *
+ *     The physical model and governing equations remain unchanged.
+ *
+ * Compilation:
+ *
+ *   CPU:
+ *     cc main.c -o twicec -lm
+ *
+ *   GPU (NVIDIA CUDA):
+ *     nvcc -ccbin g++-12 -x cu -DCUDA -Xcompiler=-fopenmp main.c -o twiceg
+ *
+ * Usage:
+ *   ./twicec conf.conf wind.txt topo.txt
+ *   ./twiceg conf.conf wind.txt topo.txt
+ *
+ */
 
-//
-// How to compile
-// CPU
-// cc main.c -o twicec -lm
-//
-// GPU
-// nvcc -ccbin g++-12 -x cu -DCUDA -Xcompiler=-fopenmp main.c -o twiceg
-//
 #include <stdio.h>
 #include <math.h>
 #include <errno.h>
